@@ -2,8 +2,10 @@
 # Xecker: checks the result of a ticket from a clean context.
 #   xecker check --ticket-id ID --ticket FILE --criteria FILE [--base REV] [--diff FILE] [--test-cmd CMD] [--round N]
 #   xecker mark RUN N real|false | revert RUN | stats | --config get
+#   xecker gate [--base REV] [--head REV] | gate-report   (risk gate, policy from main)
 # Exit: 0 pass, 1 blocked, 2 escalated (round 3 still blocked), 3 no engine ran,
-# 4 unverified (never a pass), 64 bad input, 65 bad config, 66 no timeout binary.
+# 4 unverified (never a pass), 5 needs a person (gate, enforce mode),
+# 64 bad input, 65 bad config, 66 no timeout binary.
 # Engines come from crosscheck's saved config (read only, never written) and
 # run read-only from a fresh context; the script runs the tests once itself and
 # hands the engines the evidence, because a read-only engine cannot run them.
@@ -146,6 +148,114 @@ parse_answer() {
 # ---- check ---------------------------------------------------------------------
 append_metric() { mkdir -p "$(state_dir)"; printf '%s\n' "$1" >>"$METRICS"; }
 
+# ---- risk gate -----------------------------------------------------------------
+# Paths that still need a person. The policy is read from the local main branch
+# only, never from --base or from the branch under review, so the agent that
+# wrote the change cannot loosen it. Trusting local main is a known limit.
+POLICY_REF=refs/heads/main
+POLICY_PATH=.xecker/policy.json
+DEFAULT_POLICY='{"paths":[
+  {"id":"ci","globs":[".github/workflows/*",".gitlab-ci.yml",".circleci/*","Jenkinsfile","azure-pipelines.yml"]},
+  {"id":"agent-rules","globs":[".claude/*","CLAUDE.md","AGENTS.md","GEMINI.md",".cursor/*"]},
+  {"id":"auth","globs":["auth/*","oauth/*","authn/*","login/*"]},
+  {"id":"payments","globs":["payments/*","billing/*","checkout/*"]},
+  {"id":"migrations","globs":["migrations/*","db/migrate/*"]},
+  {"id":"infra","globs":["infra/*","terraform/*","k8s/*","Dockerfile","*.tf"]},
+  {"id":"secrets","globs":[".env",".env.*","*.pem","*.key","secrets/*"]}]}'
+
+load_policy() { # sets POLICY; a broken policy stops everything, observe mode included
+  local raw
+  git rev-parse --verify -q "$POLICY_REF^{commit}" >/dev/null || die "the policy is read from main and there is no local main branch"
+  # ls-tree tells "no such file" (empty) from a git failure (die), so a broken object never downgrades to defaults.
+  raw="$(git ls-tree --name-only "$POLICY_REF" -- "$POLICY_PATH")" || die "cannot read the tree of main"
+  if [ -n "$raw" ]; then
+    raw="$(git show "$POLICY_REF:$POLICY_PATH")" || die "cannot read $POLICY_PATH on main"
+    POLICY="$(jq -c . <<<"$raw" 2>/dev/null)" && [ -n "$POLICY" ] || die "$POLICY_PATH on main is not valid JSON" 65
+  else POLICY="$(jq -c '.paths |= map(.exit = {merges: 20})' <<<"$DEFAULT_POLICY")"; fi
+  # One document; a glob with a leading "/" or "./" could never match, so it is refused instead of failing open.
+  jq -es 'length == 1 and (.[0] | type == "object" and (if has("mode") then .mode | IN("observe", "enforce") else true end)
+    and (.paths | type == "array")
+    and ([.paths[].id] | length == (unique | length))
+    and all(.paths[]; (.id | type == "string" and test("^[a-z0-9-]+$") and . != "policy")
+      and (.globs | type == "array" and length > 0 and all(.[]; type == "string" and test("^[^/\t\n][^\t\n]*$") and (startswith("./") | not)))
+      and (.exit.merges | type == "number" and . >= 1 and . == floor)))' <<<"$POLICY" >/dev/null 2>&1 \
+    || die "$POLICY_PATH on main is invalid (mode observe|enforce, paths with unique ids, globs, exit.merges >= 1)" 65
+  # The policy class is built in: editing .xecker is always for a person, and it has no exit criterion.
+  POLICY="$(jq -c '.mode //= "observe" | .paths += [{id: "policy", globs: [".xecker", ".xecker/*"], exit: null}]' <<<"$POLICY")"
+}
+
+# Prints {mode, verdict, matched} for the paths changed in HEAD-side range(s). Deterministic, from
+# paths only; both sides of a rename count. A git failure dies: it must never read as pass.
+classify() { # head base...
+  local head="$1" base id glob path globs hits=""; shift
+  : >"$work/gate-names"
+  for base in "$@"; do
+    git rev-parse --verify -q "$base^{commit}" >/dev/null && git rev-parse --verify -q "$head^{commit}" >/dev/null \
+      && git merge-base "$base" "$head" >/dev/null 2>&1 || die "cannot classify $base...$head (unknown revision or no merge base)"
+    git diff --name-only -z --no-renames "$base...$head" >>"$work/gate-names" || die "git diff failed for $base...$head"
+  done
+  globs="$(jq -r '.paths[] | .id as $id | .globs[] | "\($id)\t\(.)"' <<<"$POLICY")"
+  # Case-insensitive on purpose: a path that only differs in case must not slip past on macOS or Windows checkouts.
+  shopt -s nocasematch
+  while IFS= read -r -d '' path; do
+    while IFS=$'\t' read -r id glob; do
+      [[ $glob == \** ]] || glob="*/$glob" # a bare glob matches at any depth
+      [[ $glob == */ ]] && glob="$glob*"
+      # shellcheck disable=SC2254 # the glob is the policy's pattern on purpose
+      case "/$path" in $glob) hits="$hits$id"$'\t'"$path"$'\n' ;; esac
+    done <<<"$globs"
+  done <"$work/gate-names"
+  shopt -u nocasematch
+  jq -Rsc --argjson p "$POLICY" '(split("\n") | map(select(length > 0) | split("\t") | select(length >= 2) | {class: .[0], path: (.[1:] | join("\t"))})
+      | group_by(.class) | map({class: .[0].class, paths: (map(.path) | unique)})) as $m
+    | {mode: $p.mode, verdict: (if ($m | length) > 0 then "needs-human" else "pass" end), matched: $m}' <<<"$hits"
+}
+gate_print() { # verdict json
+  jq -r '(.matched[] | "gate: needs-human \(.class): \(.paths | join(", "))"),
+    (if .verdict == "pass" then "gate: pass" elif .mode == "enforce" then "gate: enforce mode, blocked" else "gate: observe mode, not blocking" end)' <<<"$1"
+}
+gate_blocks() { [ "$(jq -r '.verdict + "/" + .mode' <<<"$1")" = needs-human/enforce ]; }
+
+cmd_gate() { # [--base REV] [--head REV]: read-only, writes no metrics
+  local base=main head=HEAD
+  while [ $# -gt 0 ]; do
+    case "$1" in --base) base="${2:-}"; shift 2 ;; --head) head="${2:-}"; shift 2 ;; *) die "unknown option $1" ;; esac
+  done
+  ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "not inside a git repository"
+  cd "$ROOT" || exit 64
+  work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+  load_policy
+  GATE="$(classify "$head" "$base")" || exit 64 # never 2 or 5, which mean other things
+  gate_print "$GATE"
+  gate_blocks "$GATE" && exit 5
+  exit 0
+}
+
+# Per class: tickets with a passing check that touched it, one merge per ticket (ids are
+# self-reported, a known limit), reset by a revert of a counted ticket. Criteria accrue in
+# observe mode: in enforce a matched diff never reaches a pass.
+cmd_gate_report() {
+  ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "not inside a git repository"
+  cd "$ROOT" || exit 64
+  load_policy
+  [ -f "$METRICS" ] || { METRICS=/dev/null; }
+  jq -s --argjson p "$POLICY" --arg repo "$ROOT" '
+    [.[] | select(.event == "run" and .outcome == "pass") | .run] as $passed
+    | [.[] | select(.event == "gate" and .repo == $repo)] as $g
+    | ($g | map({key: .run, value: .ticket}) | from_entries) as $ticket_of
+    | [.[] | select((.event == "gate" and .repo == $repo and (.run | IN($passed[])))
+        or (.event == "revert" and (.run | IN($g[].run))))] as $stream
+    | {since: ($g | map(.ts) | min),
+       diffs_seen: ($g | map(.ticket) | unique | length),
+       would_block: ($g | group_by(.ticket) | map(last | select(.mode == "observe" and .verdict == "needs-human")) | length),
+       classes: [$p.paths[] | . as $c
+         | (reduce $stream[] as $e ([];
+             if $e.event == "gate" then (if ($e.matched | any(.class == $c.id)) and (index($e.ticket) == null) then . + [$e.ticket] else . end)
+             elif index($ticket_of[$e.run]) != null then [] else . end) | length) as $n
+         | {class: $c.id, merges_clean: $n, need: ($c.exit.merges // null),
+            met: (($c.exit.merges // null) != null and $n >= $c.exit.merges)}]}' "$METRICS"
+}
+
 cmd_check() {
   local ticket_id="" ticket="" criteria="" base=main diff_file="" test_cmd="" round=1
   while [ $# -gt 0 ]; do
@@ -177,6 +287,15 @@ cmd_check() {
   local run_id head_sha diff_sha started tests=not_run
   run_id="$(date +%s)-$$"; head_sha="$(git rev-parse HEAD)"; diff_sha="$(sha <"$work/diff.patch")"; started="$(date +%s)"
   echo "xecker-run: $run_id"
+
+  # Risk gate first: in enforce mode the branch's own tests must not run on a change a person owns.
+  # It classifies main...HEAD as well as base...HEAD, so --base cannot hide commits from it.
+  load_policy
+  GATE="$(classify HEAD "$POLICY_REF" "$base")" || exit 64
+  gate_print "$GATE"
+  append_metric "$(jq -nc --arg run "$run_id" --arg repo "$ROOT" --arg ticket "$ticket_id" --argjson g "$GATE" \
+    '{event: "gate", run: $run, repo: $repo, ticket: $ticket, ts: (now | todate)} + $g')"
+  gate_blocks "$GATE" && { echo "RESULT: needs_human"; exit 5; }
 
   # Criteria get ids AC-1.. so every engine must account for each one.
   local nc=0
@@ -339,6 +458,8 @@ case "${1:-}" in
   mark) shift; cmd_mark "$@" ;;
   revert) shift; cmd_revert "$@" ;;
   stats) cmd_stats ;;
+  gate) shift; cmd_gate "$@" ;;
+  gate-report) cmd_gate_report ;;
   --config) [ "${2:-}" = get ] || die "usage: xecker --config get"; load_config; echo "$CONFIG" | jq '{engines, models: (.cfg | map_values(.model)), efforts: (.cfg | map_values(.effort))}' ;;
-  *) die "usage: xecker check|mark|revert|stats|--config get" ;;
+  *) die "usage: xecker check|mark|revert|stats|gate|gate-report|--config get" ;;
 esac

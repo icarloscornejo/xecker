@@ -30,6 +30,10 @@ output of one test run that the script itself makes. They are read-only.
    - `3` no engine ran, `4` unverified (tests not run, an engine failed, a
      criterion nobody could verify): not a pass. Say why and hand it to a
      person. Never treat them as approval.
+   - `5` needs a person: the risk gate matched a path the policy on `main`
+     reserves for a person and the policy is in enforce mode. Stop, name the
+     paths it printed, do not advance the round. In observe mode (the default)
+     the gate only prints what it would block and the check carries on.
    - `64`, `65`, `66`: setup or input problem. Report it, never advance the
      round counter, never count it as a pass.
 5. **Mark alarms later.** `xecker mark RUN N real|false` once a finding is
@@ -41,4 +45,8 @@ output of one test run that the script itself makes. They are read-only.
 - Engines and models come from Crosscheck's config (`/crosscheck-setup`);
   Xecker never writes it. `xecker --config get` shows what it resolved.
 - A missing engine is skipped and said so; a failed one forces exit 4.
+- Risk gate: `xecker gate` classifies the diff (pass or needs-human, with the
+  matched paths) from the policy on local `main` (`.xecker/policy.json`, built-in
+  defaults when absent); `xecker gate-report` says which path classes met their
+  exit criterion. `check` runs the gate first. Never edit `.xecker/` to get past it.
 - Metrics go to `~/.claude/xecker/metrics.jsonl` (or `$XECKER_STATE_DIR`).

@@ -27,11 +27,39 @@ xecker check --ticket-id ID --ticket ticket.md --criteria criteria.md \
 ```
 
 Exit codes: 0 pass, 1 blocked (file and line printed), 2 escalated to a person
-after round 3, 3 no engine ran, 4 unverified (never a pass), 64 bad input, 65
-bad config, 66 no `timeout` or `gtimeout`. In Claude Code, `/xecker` drives the
-rounds. `xecker mark RUN N real|false`, `xecker revert RUN` and `xecker stats`
-feed and read the metrics file. Engines and models come from Crosscheck's saved
-config; run `/crosscheck-setup` first. Test it with `bash tests/selftest.sh`.
+after round 3, 3 no engine ran, 4 unverified (never a pass), 5 needs a person
+(risk gate, enforce mode), 64 bad input, 65 bad config, 66 no `timeout` or
+`gtimeout`. In Claude Code, `/xecker` drives the rounds. `xecker mark RUN N
+real|false`, `xecker revert RUN` and `xecker stats` feed and read the metrics
+file. Engines and models come from Crosscheck's saved config; run
+`/crosscheck-setup` first. Test it with `bash tests/selftest.sh`.
+
+### Risk gate
+
+`xecker gate [--base REV] [--head REV]` prints `gate: pass` or one
+`gate: needs-human <class>: <paths>` line per matched class. `check` runs it
+first. The classifier looks at paths only (both sides of a rename), from the
+policy file `.xecker/policy.json` **on the local `main` branch**: never from
+`--base`, never from the branch under review, so the agent that wrote the change
+cannot loosen it. Without the file, defaults apply: CI and workflows, agent rules
+(`.claude/`, `CLAUDE.md`, `AGENTS.md`), auth, payments, migrations, infra,
+secrets. A change to `.xecker/` is always for a person.
+
+```json
+{"mode": "observe",
+ "paths": [{"id": "ci", "globs": [".github/workflows/*"], "exit": {"merges": 20}}]}
+```
+
+- Globs match at any depth and ignore case; a trailing `/` means the directory.
+  A file with a `paths` list replaces the default classes.
+- `mode` is `observe` (default: prints and records what it would block, never
+  blocks) or `enforce` (exit 5, before any test or engine runs).
+- `exit.merges` is the exit criterion: N merges (one per ticket id, counted from
+  passing checks) without a revert in that class. `xecker gate-report` prints
+  per class the clean count, the need and whether it is met, plus how many diffs
+  it would have blocked. Releasing a class is a person editing the policy on main.
+- An invalid policy, no local `main`, or any git failure stops with 64 or 65. It
+  never reads as a pass.
 
 ## Known limits
 
@@ -43,6 +71,10 @@ config; run `/crosscheck-setup` first. Test it with `bash tests/selftest.sh`.
 - Claude and Gemini run in the repo, so they can load its agent rules. Codex runs
   in a temp directory with copies of the ticket material only.
 - Exit 0 stops a merge only if whoever calls the script enforces it.
+- The gate trusts the local `main` ref (a stale or moved `main` changes the
+  policy and the range), and ticket ids and `metrics.jsonl` are self-reported,
+  so the exit-criterion count informs a person, it never releases a class alone.
+  A repo whose trunk is not `main` is not supported by the gate yet.
 
 ## License
 

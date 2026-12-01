@@ -318,6 +318,130 @@ check "stats: escalation by reason" "$(jq -c .escalations "$T/out")" '{"still bl
 mkenv; set_all clean; chk --test-cmd "exit 0"; run_x stats
 check "stats: no markings are unmarked" "$(jq -c .verdicts "$T/out")" '{"real":0,"false":0,"unmarked":0}'
 
+# ---- 12. risk gate ------------------------------------------------------------
+hasF() { grep -qF -- "$2" "$1" 2>/dev/null && echo yes || echo no; }
+put_main() { # path content: commit a file on main, then rebase the feature branch onto it
+  git_ checkout -q main; mkdir -p "$(dirname "$T/repo/$1")"; printf '%s\n' "$2" >"$T/repo/$1"
+  git_ add -A; git_ commit -q -m "main: $1"; git_ checkout -q feat; git_ rebase -q main
+}
+put_feat() { # path content: commit a file on the feature branch
+  mkdir -p "$(dirname "$T/repo/$1")"; printf '%s\n' "$2" >"$T/repo/$1"; git_ add -A; git_ commit -q -m "feat: $1"
+}
+run_x_in() { # dir args...: like run_x from another directory
+  local dir="$1"; shift
+  ( cd "$dir" && env -i PATH="$T/bin" HOME="$T/home" GIT_CONFIG_NOSYSTEM=1 CROSSCHECK_STATE_DIR="$T/cc" \
+      XECKER_STATE_DIR="$T/st" STUB_DIR="$T/stubs" bash "$XECKER" "$@" ) >"$T/out" 2>"$T/err"
+  rc=$?; cat "$T/err" >>"$T/out"
+}
+ENFORCE_AUTH='{"mode":"enforce","paths":[{"id":"auth","globs":["auth/*"],"exit":{"merges":2}}]}'
+OBSERVE_CI='{"paths":[{"id":"ci","globs":[".github/workflows/*"],"exit":{"merges":2}}]}'
+gate_events() { jq -s '[.[] | select(.event == "gate")] | length' "$T/st/metrics.jsonl" 2>/dev/null || echo 0; }
+
+# defaults: each class matches at any depth, case-insensitively, and nothing is recorded
+for pair in .github/workflows/x.yml:ci .GITHUB/workflows/x.yml:ci .claude/x:agent-rules AGENTS.md:agent-rules \
+    pkg/.claude/x:agent-rules auth/x:auth src/auth/x:auth payments/x:payments db/migrate/x:migrations \
+    infra/x:infra .env:secrets .env.local:secrets sub/.env:secrets .ENV:secrets; do
+  mkenv; put_feat "${pair%%:*}" changed; run_x gate
+  check "default class ${pair##*:} for ${pair%%:*}" "$(hasF "$T/out" "gate: needs-human ${pair##*:}: ${pair%%:*}")" yes
+  check "observe gate exits 0 for ${pair%%:*}" "$rc" 0
+done
+mkenv; run_x gate
+check "benign diff passes" "$(hasF "$T/out" 'gate: pass')" yes
+check "standalone gate writes no metrics" "$([ -e "$T/st/metrics.jsonl" ] && echo yes || echo no)" no
+
+# observe: check records the gate event, says it did not block, and still runs the engines
+mkenv; put_feat .github/workflows/ci.yml 'on: push'; chk
+check "observe check exits 0" "$rc" 0
+check "observe says would block" "$(hasF "$T/out" 'gate: needs-human ci: .github/workflows/ci.yml')" yes
+check "observe says not blocking" "$(hasF "$T/out" 'gate: observe mode, not blocking')" yes
+check "observe still runs engines" "$([ -e "$T/stubs/claude.start" ] && echo yes || echo no)" yes
+check "gate event recorded" "$(gate_events)" 1
+
+# enforce, from the policy on main only: no test command, no engine, no run event
+mkenv; put_main .xecker/policy.json "$ENFORCE_AUTH"; put_feat auth/login.sh x; chk --test-cmd "touch $T/ran"
+check "enforce check exits 5" "$rc" 5
+check "enforce result line" "$(hasF "$T/out" 'RESULT: needs_human')" yes
+check "enforce ran no tests" "$([ -e "$T/ran" ] && echo yes || echo no)" no
+check "enforce started no engine" "$([ -e "$T/stubs/claude.start" ] && echo yes || echo no)" no
+check "enforce wrote no run event" "$(jq -s '[.[] | select(.event == "run")] | length' "$T/st/metrics.jsonl")" 0
+check "enforce wrote the gate event" "$(gate_events)" 1
+run_x gate
+check "standalone enforce exits 5" "$rc" 5
+
+# tampering: the branch weakens the policy and touches a protected path
+mkenv; put_main .xecker/policy.json "$ENFORCE_AUTH"
+put_feat .xecker/policy.json '{"mode":"observe","paths":[]}'; put_feat auth/x y; run_x gate
+check "tamper: auth still matched" "$(hasF "$T/out" 'gate: needs-human auth: auth/x')" yes
+check "tamper: policy edit matched" "$(hasF "$T/out" 'gate: needs-human policy: .xecker/policy.json')" yes
+check "tamper: branch cannot turn enforce off" "$rc" 5
+mkenv; put_main .xecker/policy.json "$ENFORCE_AUTH"; put_feat auth/x y
+put_feat .xecker/policy.json '{"mode":"observe","paths":[]}'; chk --base HEAD~1
+check "tamper: --base cannot hide earlier commits" "$rc" 5
+mkenv; put_feat .xecker/policy.json '{"mode":"observe","paths":[]}'; put_feat auth/x y; run_x gate
+check "new branch policy: defaults still apply" "$(hasF "$T/out" 'gate: needs-human auth: auth/x')" yes
+check "new branch policy: policy class matched" "$(hasF "$T/out" 'gate: needs-human policy: .xecker/policy.json')" yes
+mkenv; put_main .xecker/policy.json "$ENFORCE_AUTH"; git_ rm -q .xecker/policy.json; git_ commit -q -m rm; run_x gate
+check "deleting the policy matches policy class" "$(hasF "$T/out" 'gate: needs-human policy: .xecker/policy.json')" yes
+mkenv; put_feat .xecker x; run_x gate
+check ".xecker replaced by a file matches policy class" "$(hasF "$T/out" 'gate: needs-human policy: .xecker')" yes
+mkenv; put_feat .xecker/policy.json '{}'; run_x_in "$T/repo/src" gate
+check "gate from a subdirectory uses repo-relative paths" "$(hasF "$T/out" 'gate: needs-human policy: .xecker/policy.json')" yes
+
+# renames: both sides of a rename are classified
+mkenv; put_main .github/workflows/ci.yml 'on: push'; mkdir -p "$T/repo/docs"; git_ mv .github/workflows/ci.yml docs/ci.txt; git_ commit -q -m mv; run_x gate
+check "rename out of a protected dir matches the old path" "$(hasF "$T/out" 'gate: needs-human ci: .github/workflows/ci.yml')" yes
+mkenv; mkdir -p "$T/repo/.github/workflows"; git_ mv src/greet.sh .github/workflows/greet.sh; git_ commit -q -m mv; run_x gate
+check "rename into a protected dir matches the new path" "$(hasF "$T/out" 'gate: needs-human ci: .github/workflows/greet.sh')" yes
+
+# empty diff passes; a git failure never does
+mkenv; git_ checkout -q main; git_ checkout -q -b same; run_x gate
+check "empty diff passes" "$(hasF "$T/out" 'gate: pass')" yes
+check "empty diff exits 0" "$rc" 0
+mkenv; run_x gate --head nope
+check "unknown head: 64, never pass" "$rc" 64
+check "unknown head prints no pass" "$(hasF "$T/out" 'gate: pass')" no
+mkenv; git_ checkout -q --orphan orphan; git_ rm -rfq .; printf a >"$T/repo/f"; git_ add -A; git_ commit -q -m orphan; run_x gate
+check "no merge base: 64, never pass" "$rc" 64
+mkenv; git_ branch -m main trunk; run_x gate --base trunk
+check "no main branch: 64" "$rc" 64
+check "no main branch says so" "$(hasF "$T/out" 'main')" yes
+
+# invalid policy on main stops everything, observe mode included
+for bad in '{broken' '' '{"paths":[{"id":"a","globs":["x"],"exit":{"merges":0}}]}' \
+    '{"paths":[{"id":"a","globs":["x"],"exit":{"merges":1}},{"id":"a","globs":["y"],"exit":{"merges":1}}]}' \
+    '{"paths":[{"id":"policy","globs":["x"],"exit":{"merges":1}}]}' '{"mode":"loud","paths":[]}' '{"mode":false,"paths":[]}' \
+    '{"paths":[{"id":"a","globs":["/Dockerfile"],"exit":{"merges":1}}]}' '{"paths":[{"id":"a","globs":["./x"],"exit":{"merges":1}}]}' \
+    '{"mode":"enforce","paths":[]} {"paths":[]}'; do
+  mkenv; put_main .xecker/policy.json "$bad"; put_feat auth/x y; chk --test-cmd "touch $T/ran"
+  check "invalid policy $bad: 65" "$rc" 65
+  check "invalid policy $bad ran nothing" "$([ -e "$T/ran" ] || [ -e "$T/stubs/claude.start" ] && echo yes || echo no)" no
+done
+
+# exit criteria: one merge per ticket, a revert of a counted ticket resets, other repos do not count
+mkenv; put_main .xecker/policy.json "$OBSERVE_CI"
+run_x gate-report
+check "report with no metrics: zero streak" "$(jq -c '[.classes[] | select(.class == "ci") | .merges_clean]' "$T/out")" '[0]'
+check "report with no metrics: since is null" "$(jq -c .since "$T/out")" null
+put_feat .github/workflows/ci.yml 'on: push'
+chk --ticket-id A; runA="$(head -n 1 "$T/out" | sed 's/xecker-run: //')"
+chk --ticket-id B
+run_x gate-report
+check "two tickets: merges_clean 2" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 2
+check "two tickets: criterion met" "$(jq '.classes[] | select(.class == "ci") | .met' "$T/out")" true
+check "report: need from the policy" "$(jq '.classes[] | select(.class == "ci") | .need' "$T/out")" 2
+check "report: diffs seen" "$(jq .diffs_seen "$T/out")" 2
+check "report: would block" "$(jq .would_block "$T/out")" 2
+check "report: policy class is never met" "$(jq '.classes[] | select(.class == "policy") | .met' "$T/out")" false
+put_feat docs.txt x; chk --ticket-id A --base HEAD~1; run_x gate-report
+check "same ticket again does not count" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 2
+printf '%s\n%s\n' '{"event":"gate","run":"other-1","repo":"/elsewhere","ticket":"Z","ts":"2026-01-01T00:00:00Z","mode":"observe","verdict":"needs-human","matched":[{"class":"ci","paths":["x"]}]}' \
+  '{"event":"run","run":"other-1","outcome":"pass","ticket":"Z","diff_sha":"x"}' >>"$T/st/metrics.jsonl"
+run_x gate-report
+check "another repo's events do not count" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 2
+run_x revert "$runA"; run_x gate-report
+check "revert of a counted ticket resets" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 0
+check "reset class is not met" "$(jq '.classes[] | select(.class == "ci") | .met' "$T/out")" false
+
 # ---- 11. no real model -------------------------------------------------------
 check "stubs only on PATH" "$(for t in claude codex agy; do [ "$(head -c 9 "$T/bin/$t")" = "#!/bin/ba" ] || echo real; done | wc -l | tr -d ' ')" 0
 

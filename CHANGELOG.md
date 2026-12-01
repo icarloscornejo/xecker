@@ -2,6 +2,24 @@
 
 All notable changes to Xecker. Follows SemVer.
 
+## 0.2.0
+
+Risk gate: paths that still need a person.
+
+- **Policy file** `.xecker/policy.json`, read from the local `main` only (never
+  from `--base` or the branch under review), with built-in defaults for CI and
+  workflows, agent rules, auth, payments, migrations, infra and secrets. A
+  change to `.xecker/` is itself needs-human.
+- **`xecker gate`** classifies a diff as pass or needs-human with the matched
+  paths, from paths only and fail closed (a git failure is 64, never a pass).
+  `check` runs it first, before the criteria and the tests.
+- **Observe mode by default**: it records what it would block in the metrics and
+  never blocks. `"mode": "enforce"` on main makes it exit 5.
+- **`xecker gate-report`** prints per class the merges without a revert, the
+  exit criterion and whether it is met.
+- **Selftest** covers policy tampering from the branch, renames, an empty diff,
+  invalid policies and the exit criteria.
+
 ## 0.1.0
 
 First check: the result of a ticket, judged from a clean context.
