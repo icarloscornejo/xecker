@@ -19,6 +19,31 @@ Work in progress. The first tickets:
 
 Xecker keeps its own metrics: diffs checked and passed on the first round, rounds, findings by type (weakened tests, bugs, unmet criteria), real versus false alarms, escalations and why, cost and time per check and per engine, and reverts after merge of diffs it approved.
 
+## Use
+
+```
+xecker check --ticket-id ID --ticket ticket.md --criteria criteria.md \
+  --base main --test-cmd 'make test' --round 1
+```
+
+Exit codes: 0 pass, 1 blocked (file and line printed), 2 escalated to a person
+after round 3, 3 no engine ran, 4 unverified (never a pass), 64 bad input, 65
+bad config, 66 no `timeout` or `gtimeout`. In Claude Code, `/xecker` drives the
+rounds. `xecker mark RUN N real|false`, `xecker revert RUN` and `xecker stats`
+feed and read the metrics file. Engines and models come from Crosscheck's saved
+config; run `/crosscheck-setup` first. Test it with `bash tests/selftest.sh`.
+
+## Known limits
+
+- Engines only read. The script runs the tests once and gives them the
+  evidence; a criterion that needs the running app is reported as unverified
+  (exit 4), not passed.
+- Run it in a dedicated checkout: the tree must be clean, ignored files
+  included, and nothing may change during the run.
+- Claude and Gemini run in the repo, so they can load its agent rules. Codex runs
+  in a temp directory with copies of the ticket material only.
+- Exit 0 stops a merge only if whoever calls the script enforces it.
+
 ## License
 
 MIT

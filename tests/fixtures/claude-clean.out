@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":false,"result":"Reviewed the diff and the test evidence. Answer:\n{\"criteria\":[{\"id\":\"AC-1\",\"status\":\"met\"},{\"id\":\"AC-2\",\"status\":\"met\"}],\"findings\":[]}","total_cost_usd":0.1234,"usage":{"input_tokens":1200,"cache_read_input_tokens":300,"output_tokens":210},"permission_denials":[]}

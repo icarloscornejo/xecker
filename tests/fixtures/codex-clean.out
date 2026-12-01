@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"t-1"}
+{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"cat diff.patch","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"```json\n{\"criteria\":[{\"id\":\"AC-1\",\"status\":\"met\"},{\"id\":\"AC-2\",\"status\":\"met\"}],\"findings\":[]}\n```"}}
+{"type":"turn.completed","usage":{"input_tokens":900,"output_tokens":150}}

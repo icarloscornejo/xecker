@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Thin wrapper so `xecker` is a bare command while the plugin is enabled
+# (same approach as crosscheck: resolve relative to this file, no plugin variable).
+set -euo pipefail
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec "$dir/lib/xecker.sh" "$@"

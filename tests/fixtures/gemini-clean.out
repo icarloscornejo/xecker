@@ -1,0 +1,1 @@
+{"status":"SUCCESS","finished_reason":"stop","response":"@@NONCE@@\n{\"criteria\":[{\"id\":\"AC-1\",\"status\":\"met\"},{\"id\":\"AC-2\",\"status\":\"met\"}],\"findings\":[]}","denied_actions":[]}

@@ -1,0 +1,13 @@
+{
+  "name": "xecker",
+  "owner": {
+    "name": "Carlos Cornejo"
+  },
+  "plugins": [
+    {
+      "name": "xecker",
+      "source": "./",
+      "description": "Checks a ticket's result from a clean context with Claude, Codex and Gemini, read-only, and blocks the merge with file and line. Use /xecker."
+    }
+  ]
+}
