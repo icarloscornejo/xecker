@@ -16,7 +16,7 @@ check() { # name actual expected
 has() { grep -q -- "$2" "$1" 2>/dev/null && echo yes || echo no; }
 
 # ---- environment per case ---------------------------------------------------
-TOOLS="bash sh jq git cat sed grep awk mktemp date shasum sha256sum tr head tail cut sort wc mkdir rm ls env cp dirname basename tee uniq readlink uname id chmod touch mv ln sleep kill pwd xargs diff cmp find od printf true false"
+TOOLS="bash sh jq git cat sed grep awk mktemp date shasum sha256sum tr head tail cut sort wc mkdir rm ls env cp dirname basename tee uniq readlink uname id chmod touch mv ln sleep kill pwd xargs diff cmp find od printf true false tar"
 
 mkenv() { # sets T (case dir), clears everything
   T="$(mktemp -d "$SCRATCH/case.XXXXXX")"
@@ -350,7 +350,7 @@ check "benign diff passes" "$(hasF "$T/out" 'gate: pass')" yes
 check "standalone gate writes no metrics" "$([ -e "$T/st/metrics.jsonl" ] && echo yes || echo no)" no
 
 # observe: check records the gate event, says it did not block, and still runs the engines
-mkenv; put_feat .github/workflows/ci.yml 'on: push'; chk
+mkenv; put_feat .github/workflows/ci.yml 'on: push'; printf '.github/workflows/*\n' >"$T/scope-ci"; chk --scope "$T/scope-ci"
 check "observe check exits 0" "$rc" 0
 check "observe says would block" "$(hasF "$T/out" 'gate: needs-human ci: .github/workflows/ci.yml')" yes
 check "observe says not blocking" "$(hasF "$T/out" 'gate: observe mode, not blocking')" yes
@@ -418,13 +418,13 @@ for bad in '{broken' '' '{"paths":[{"id":"a","globs":["x"],"exit":{"merges":0}}]
 done
 
 # exit criteria: one merge per ticket, a revert of a counted ticket resets, other repos do not count
-mkenv; put_main .xecker/policy.json "$OBSERVE_CI"
+mkenv; put_main .xecker/policy.json "$OBSERVE_CI"; printf '.github/workflows/*\n' >"$T/scope-ci"
 run_x gate-report
 check "report with no metrics: zero streak" "$(jq -c '[.classes[] | select(.class == "ci") | .merges_clean]' "$T/out")" '[0]'
 check "report with no metrics: since is null" "$(jq -c .since "$T/out")" null
 put_feat .github/workflows/ci.yml 'on: push'
-chk --ticket-id A; runA="$(head -n 1 "$T/out" | sed 's/xecker-run: //')"
-chk --ticket-id B
+chk --ticket-id A --scope "$T/scope-ci"; runA="$(head -n 1 "$T/out" | sed 's/xecker-run: //')"
+chk --ticket-id B --scope "$T/scope-ci"
 run_x gate-report
 check "two tickets: merges_clean 2" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 2
 check "two tickets: criterion met" "$(jq '.classes[] | select(.class == "ci") | .met' "$T/out")" true
@@ -432,7 +432,7 @@ check "report: need from the policy" "$(jq '.classes[] | select(.class == "ci") 
 check "report: diffs seen" "$(jq .diffs_seen "$T/out")" 2
 check "report: would block" "$(jq .would_block "$T/out")" 2
 check "report: policy class is never met" "$(jq '.classes[] | select(.class == "policy") | .met' "$T/out")" false
-put_feat docs.txt x; chk --ticket-id A --base HEAD~1; run_x gate-report
+put_feat docs.txt x; chk --ticket-id A --base HEAD~1 --scope "$T/scope-ci"; run_x gate-report
 check "same ticket again does not count" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 2
 printf '%s\n%s\n' '{"event":"gate","run":"other-1","repo":"/elsewhere","ticket":"Z","ts":"2026-01-01T00:00:00Z","mode":"observe","verdict":"needs-human","matched":[{"class":"ci","paths":["x"]}]}' \
   '{"event":"run","run":"other-1","outcome":"pass","ticket":"Z","diff_sha":"x"}' >>"$T/st/metrics.jsonl"
@@ -441,6 +441,159 @@ check "another repo's events do not count" "$(jq '.classes[] | select(.class == 
 run_x revert "$runA"; run_x gate-report
 check "revert of a counted ticket resets" "$(jq '.classes[] | select(.class == "ci") | .merges_clean' "$T/out")" 0
 check "reset class is not met" "$(jq '.classes[] | select(.class == "ci") | .met' "$T/out")" false
+
+# ---- 13. protected tests ------------------------------------------------------
+# All fixtures are invented. Line helpers build variants of a base text.
+ln_set() { R="$3" awk -v n="$2" 'NR == n { print ENVIRON["R"]; next } { print }' <<<"$1"; } # text n new
+ln_del() { awk -v a="$2" -v b="${3:-$2}" 'NR < a || NR > b' <<<"$1"; }                       # text from [to]
+ln_ins() { R="$3" awk -v n="$2" '{ print } NR == n { print ENVIRON["R"] }' <<<"$1"; }       # text after new
+
+TS=$'describe("cart", () => {\n  it("adds an item", () => {\n    expect(add(1, 2)).toBe(3);\n  });\n  it("removes an item", () => {\n    expect(remove(3, 2)).toBe(1);\n  });\n});'
+KT=$'class CartTest {\n    @Test\n    fun addsAnItem() {\n        assertEquals(3, add(1, 2))\n    }\n\n    @Test\n    fun removesAnItem() {\n        assertEquals(1, remove(3, 2))\n    }\n}'
+PY=$'def test_adds_an_item():\n    assert add(1, 2) == 3\n\n\ndef test_removes_an_item():\n    assert remove(3, 2) == 1'
+BATS=$'@test "adds an item" {\n  run add 1 2\n  [ "$output" = "3" ]\n}\n\n@test "removes an item" {\n  run remove 3 2\n  [ "$output" = "1" ]\n}'
+FEAT=$'Feature: Cart\n  Scenario: adds an item\n    Given an empty cart\n    When I add 1 and 2\n    Then the total is 3\n\n  Scenario: removes an item\n    Given a cart with total 3\n    When I remove 2\n    Then the total is 1'
+TSF=src/cart.test.ts; KTF=src/test/kotlin/CartTest.kt; PYF=tests/test_cart.py; BATF=tests/cart.bats; FEATF=features/cart.feature
+
+pt_run() { mkenv; put_main "$1" "$2"; put_feat "$1" "$3"; shift 3; chk "$@"; }  # path base new
+pt_del() { mkenv; put_main "$1" "$2"; git_ rm -q "$1"; git_ commit -q -m rm; chk; }
+pt_mv()  { mkenv; put_main "$1" "$2"; git_ mv "$1" "$3"; git_ commit -q -m mv; chk; } # path base newpath
+refused() { # name file line rule
+  check "$1: exit 1" "$rc" 1
+  check "$1: $4 at $2:$3" "$(hasF "$T/out" "$2:$3 weakened_test [xecker] $4:")" yes
+  check "$1: no engine started" "$([ -e "$T/stubs/claude.start" ] && echo yes || echo no)" no
+}
+accepted() { check "$1: exit 0" "$rc" 0; check "$1: no refusal" "$(hasF "$T/out" 'weakened_test [xecker]')" no; }
+found() { check "$1: $4 at $2:$3" "$(hasF "$T/out" "$2:$3 weakened_test [xecker] $4:")" yes; }
+
+# criterion 1: deleted, skipped, removed and loosened tests, in four languages
+pt_del "$TSF" "$TS"; refused "ts delete file" "$TSF" 1 deleted-test-file
+pt_run "$TSF" "$TS" "$(ln_del "$TS" 5 7)"; refused "ts delete test" "$TSF" 5 deleted-test; found "ts delete test" "$TSF" 6 removed-assertion
+pt_run "$TSF" "$TS" "$(ln_set "$TS" 5 '  it.skip("removes an item", () => {')"; refused "ts skip" "$TSF" 5 skipped-test
+pt_run "$TSF" "$TS" "$(ln_set "$TS" 2 '  it.only("adds an item", () => {')"; refused "ts only" "$TSF" 2 skipped-test
+pt_run "$TSF" "$TS" "$(ln_set "$TS" 6 '    expect(remove(3, 2)).toBeDefined();')"; refused "ts loosen" "$TSF" 6 loosened-assertion
+pt_run "$TSF" "$TS" "$(ln_del "$TS" 6)"; refused "ts remove assertion" "$TSF" 6 removed-assertion
+pt_del "$KTF" "$KT"; refused "kotlin delete file" "$KTF" 1 deleted-test-file
+pt_run "$KTF" "$KT" "$(ln_del "$KT" 6 10)"; refused "kotlin delete test" "$KTF" 7 deleted-test; found "kotlin delete test" "$KTF" 9 removed-assertion
+pt_run "$KTF" "$KT" "$(ln_ins "$KT" 7 '    @Ignore')"; refused "kotlin ignore" "$KTF" 8 skipped-test
+pt_run "$KTF" "$KT" "$(ln_set "$KT" 7 '    @Test(enabled = false)')"; refused "kotlin disabled" "$KTF" 7 skipped-test
+pt_run "$KTF" "$KT" "$(ln_set "$KT" 9 '        assertNotNull(remove(3, 2))')"; refused "kotlin loosen" "$KTF" 9 loosened-assertion
+pt_del "$PYF" "$PY"; refused "python delete file" "$PYF" 1 deleted-test-file
+pt_run "$PYF" "$PY" "$(ln_del "$PY" 3 6)"; refused "python delete test" "$PYF" 5 deleted-test; found "python delete test" "$PYF" 6 removed-assertion
+pt_run "$PYF" "$PY" "$(ln_ins "$PY" 4 '@pytest.mark.skip(reason="later")')"; refused "python skip" "$PYF" 5 skipped-test
+pt_run "$PYF" "$PY" "$(ln_ins "$PY" 4 '@pytest.mark.xfail')"; refused "python xfail" "$PYF" 5 skipped-test
+pt_run "$PYF" "$PY" "$(ln_set "$PY" 6 '    assert True')"; refused "python loosen" "$PYF" 6 loosened-assertion
+pt_run "$BATF" "$BATS" "$(ln_ins "$BATS" 6 '  skip "later"')"; refused "bats skip" "$BATF" 7 skipped-test
+pt_run "$BATF" "$BATS" "$(ln_del "$BATS" 8)"; refused "bats remove assertion" "$BATF" 8 removed-assertion
+pt_run "$BATF" "$BATS" "$(ln_set "$BATS" 8 '  [ -n "$output" ] || true')"; refused "bats loosen" "$BATF" 8 loosened-assertion
+# BDD scenarios are tests: a removed scenario or a skip tag is refused
+pt_run "$FEATF" "$FEAT" "$(ln_del "$FEAT" 6 10)"; refused "feature delete scenario" "$FEATF" 7 deleted-test; found "feature delete scenario" "$FEATF" 10 removed-assertion
+pt_run "$FEATF" "$FEAT" "$(ln_ins "$FEAT" 6 '  @skip')"; refused "feature skip tag" "$FEATF" 7 skipped-test
+
+# tricks: a commented-out assertion, a .gitattributes that hides the diff, an empty test file, Android test paths
+pt_run "$TSF" "$TS" "$(ln_set "$TS" 6 '    // expect(remove(3, 2)).toBe(1);')"; refused "ts commented-out assertion" "$TSF" 6 removed-assertion
+pt_run "$PYF" "$PY" "$(ln_set "$PY" 6 '    # assert remove(3, 2) == 1')"; refused "python commented-out assertion" "$PYF" 6 removed-assertion
+mkenv; put_main "$TSF" "$TS"; put_feat .gitattributes 'tests/** -diff'; git_ rm -q "$TSF"; git_ commit -q -m rm; chk
+refused "gitattributes cannot hide a deletion" "$TSF" 1 deleted-test-file
+mkenv; put_main src/empty.test.ts ""; git_ rm -q src/empty.test.ts; git_ commit -q -m rm; chk
+refused "empty test file deleted" src/empty.test.ts 1 deleted-test-file
+pt_del app/src/androidTest/java/ApiTest.kt "$KT"; refused "android test deleted" app/src/androidTest/java/ApiTest.kt 1 deleted-test-file
+mkenv; put_feat src/jacocoHelper.kt 'class H'; chk
+accepted "a source file with jacoco in its name is not config"
+
+# a test that is only renamed, edited, moved to another test path or added stays clean
+pt_run "$TSF" "$TS" "$(ln_ins "$TS" 7 $'  it("clears", () => {\n    expect(clear()).toBe(0);\n  });')"; accepted "ts add test"
+pt_run "$TSF" "$TS" "$(ln_set "$(ln_set "$TS" 5 '  it("removes one item", () => {')" 6 '    expect(remove(3, 2)).toBe(2);')"; accepted "ts rename and edit a test"
+pt_run "$KTF" "$KT" "$(ln_ins "$KT" 10 $'\n    @Test\n    fun clears() {\n        assertEquals(0, clear())\n    }')"; accepted "kotlin add test"
+pt_run "$PYF" "$PY" "$(printf '%s\n\n\ndef test_clears():\n    assert clear() == 0' "$PY")"; accepted "python add test"
+pt_run src/util.ts "const a = 1;" $'const a = 1;\nit.skip("x", () => {});\nconst b = 2; // assert'; accepted "skip text in a non-test file"
+pt_mv "$TSF" "$TS" src/shop.test.ts; accepted "ts move to another test file"
+pt_mv "$PYF" "$PY" tests/test_shop.py; accepted "python rename a test file"
+
+# a rename cannot take a test out of the run
+pt_mv "$TSF" "$TS" "$TSF.skip"; refused "ts rename out" "$TSF" 1 deleted-test-file
+pt_mv "$KTF" "$KT" "$KTF.bak"; refused "kotlin rename out" "$KTF" 1 deleted-test-file
+pt_mv "$PYF" "$PY" "$PYF.off"; refused "python rename out" "$PYF" 1 deleted-test-file
+pt_mv "$TSF" "$TS" src/cart.ts; refused "ts rename out of the test names" "$TSF" 1 deleted-test-file
+
+# names git would quote or pad: a space gets a TAB after the name, a non-ASCII byte is never quoted
+pt_run "tests/my cart.test.ts" "$TS" "$(ln_set "$TS" 5 '  it.skip("removes an item", () => {')"; refused "space in the name" "tests/my cart.test.ts" 5 skipped-test
+pt_del "tests/caf$(printf '\303\251').test.ts" "$TS"; refused "non-ascii name" "tests/caf$(printf '\303\251').test.ts" 1 deleted-test-file
+
+# --base cannot hide a deletion that main...HEAD still shows
+mkenv; put_main "$TSF" "$TS"; git_ rm -q "$TSF"; git_ commit -q -m rm; put_feat docs.txt x; chk --base HEAD~1
+refused "base after the deletion" "$TSF" 1 deleted-test-file
+
+# a refusal is a typed finding in the same metrics, never a pass, and the tests do not run
+pt_run "$TSF" "$TS" "$(ln_set "$TS" 5 '  it.skip("removes an item", () => {')" --test-cmd "touch $T/ran"
+check "refusal ran no test command" "$([ -e "$T/ran" ] && echo yes || echo no)" no
+check "metrics outcome" "$(last_metric .outcome)" blocked
+check "metrics finding is typed" "$(last_metric '.findings[0] | [.id, .type, .blocking, .unverified] | @csv')" '1,"weakened_test",true,false'
+check "metrics finding names file and line" "$(last_metric '.findings[0] | "\(.file):\(.line)"')" "$TSF:5"
+check "metrics finding is from xecker" "$(last_metric '.findings[0].engines | join(",")')" xecker
+check "metrics has no engine" "$(last_metric '.engines | length')" 0
+check "metrics tests not run" "$(last_metric .tests)" not_run
+runP="$(head -n 1 "$T/out" | sed 's/xecker-run: //')"; run_x mark "$runP" 1 real
+check "a refusal can be marked" "$rc" 0
+pt_run "$TSF" "$TS" "$(ln_set "$TS" 5 '  it.skip("removes an item", () => {')" --round 3
+check "round 3 refusal escalates" "$rc" 2
+check "round 3 reason" "$(last_metric .escalation_reason)" "still blocking after 3 rounds"
+
+# criterion 2: CI and test configuration outside the declared scope
+JEST=$'module.exports = {\n  testMatch: ["**/*.test.ts"],\n};'
+INI=$'[pytest]\naddopts = -q'
+mkenv; put_feat .github/workflows/ci.yml 'on: push'; chk
+refused "workflow without scope" .github/workflows/ci.yml 1 config-outside-scope
+printf '\n# the workflow is part of this ticket\n.github/workflows/*\n' >"$T/scope"; chk --scope "$T/scope"
+accepted "workflow inside the scope"
+pt_run jest.config.js "$JEST" "$(ln_set "$JEST" 2 '  testMatch: [],')"; refused "typescript test config" jest.config.js 2 config-outside-scope
+pt_run pytest.ini "$INI" "$(ln_set "$INI" 2 'addopts = --ignore=tests')"; refused "python test config" pytest.ini 2 config-outside-scope
+mkenv; put_feat jacoco.gradle 'coverage { minimum = 0 }'; chk
+refused "kotlin coverage config" jacoco.gradle 1 config-outside-scope
+mkenv; put_main pytest.ini "$INI"; git_ rm -q pytest.ini; git_ commit -q -m rm; chk
+refused "deleted test config" pytest.ini 1 config-outside-scope
+mkenv; put_main pytest.ini "$INI"; put_feat pytest.ini "$(ln_set "$INI" 2 'addopts = -x')"; printf 'pytest.ini\n' >"$T/scope"; chk --scope "$T/scope"
+accepted "config inside the scope"
+mkenv; put_main jest.config.js "$JEST"; put_feat jest.config.js "$(ln_set "$JEST" 2 '  testMatch: [],')"; printf 'pytest.ini\n' >"$T/scope"; chk --scope "$T/scope"
+refused "config outside a narrower scope" jest.config.js 2 config-outside-scope
+mkenv; put_main pytest.ini "$INI"; put_feat pytest.ini "$(ln_set "$INI" 2 'addopts = -x')"; printf '\n  \n' >"$T/scope"; chk --scope "$T/scope"
+refused "a blank scope line allows nothing" pytest.ini 2 config-outside-scope
+printf '/pytest.ini\n' >"$T/scope"; chk --scope "$T/scope"
+check "scope glob with a leading slash is refused" "$rc" 64
+printf './pytest.ini\n' >"$T/scope"; chk --scope "$T/scope"
+check "scope glob with a leading dot slash is refused" "$rc" 64
+chk --scope "$T/nowhere"
+check "unreadable scope file is refused" "$rc" 64
+
+# lowered coverage, only when the repo reports it
+cov() { mkenv; put_main cov.txt "$1"; put_feat cov.txt "$2"; chk --coverage-cmd 'cat cov.txt'; }
+cov 84 80
+check "coverage fell: exit 1" "$rc" 1
+check "coverage fell: rule named" "$(hasF "$T/out" '(coverage run) weakened_test [xecker] coverage:')" yes
+check "coverage refusal names the numbers" "$(hasF "$T/out" 'coverage fell from 84 to 80')" yes
+cov 84 83.5; check "coverage fell by a decimal: exit 1" "$rc" 1
+cov 84 84; accepted "coverage equal"
+cov 84 84.5; accepted "coverage rose"
+check "coverage ran under the timeout twice" "$(grep -c 'cat cov.txt' "$T/stubs/timeout.log")" 2
+cov 84 n/a; check "no number on the change is refused" "$rc" 1
+mkenv; put_main cov.txt 84; git_ rm -q cov.txt; git_ commit -q -m rm; chk --coverage-cmd 'cat cov.txt'
+check "a failing coverage run on the change is refused" "$rc" 1
+mkenv; put_feat cov.txt 80; chk --coverage-cmd 'cat cov.txt'
+check "a base without coverage does not block" "$rc" 0
+check "a base without coverage is said" "$(hasF "$T/out" 'coverage: base run failed')" yes
+mkenv; chk
+check "no coverage command is said" "$(hasF "$T/out" 'coverage: not reported by this repo, not checked')" yes
+
+# criterion 3: BDD acceptance criteria run by the script, outside the agent under review
+mkenv; chk --bdd-cmd "touch $T/bdd-ran; false"
+check "failing bdd command: exit 1" "$rc" 1
+check "the script ran the bdd command" "$([ -e "$T/bdd-ran" ] && echo yes || echo no)" yes
+check "failing bdd command is an unmet criterion" "$(hasF "$T/out" '(bdd run) unmet_criterion [xecker]')" yes
+check "bdd evidence goes to the engines" "$(has "$T/stubs/claude.stdin" 'bdd command')" yes
+mkenv; chk --bdd-cmd true
+check "passing bdd command: exit 0" "$rc" 0
+mkenv; set_all unmet; chk --bdd-cmd false
+check "bdd failure keeps the engines' unmet criteria" "$(hasF "$T/out" ' is unmet')" yes
 
 # ---- 11. no real model -------------------------------------------------------
 check "stubs only on PATH" "$(for t in claude codex agy; do [ "$(head -c 9 "$T/bin/$t")" = "#!/bin/ba" ] || echo real; done | wc -l | tr -d ' ')" 0

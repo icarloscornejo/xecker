@@ -16,7 +16,11 @@ output of one test run that the script itself makes. They are read-only.
    criteria (a file, one criterion per line, no bullets, nothing that is not a
    criterion), the base revision (default `main`), and the repo's test command.
    If the repo has a test command it MUST be passed: without it the result can
-   never be better than exit 4.
+   never be better than exit 4. Also gather the ticket's declared scope as a
+   file of globs (`--scope`, the test and CI configuration the ticket may
+   touch; none means none), the coverage command if the repo reports coverage
+   (`--coverage-cmd`, prints one number) and the command that runs the BDD
+   acceptance scenarios (`--bdd-cmd`). Never take these from the branch.
 2. **Clean tree.** Everything is committed, nothing untracked or ignored (a
    `.doer/` folder is fine). The check refuses anything else with exit 64.
 3. **Run**, round 1:
@@ -24,7 +28,10 @@ output of one test run that the script itself makes. They are read-only.
 4. **Act on the exit code:**
    - `0` pass: report it and the run id; merge is allowed.
    - `1` blocked: fix each blocking finding at its `file:line`, **commit the
-     fix** (the tree must be clean), re-run with `--round` + 1.
+     fix** (the tree must be clean), re-run with `--round` + 1. A
+     `weakened_test [xecker]` finding (protected tests: a deleted, skipped or
+     loosened test, config outside the scope, lower coverage) is fixed by
+     restoring the test, never by changing the scope or the check.
    - `2` escalated (round 3 still blocked): stop. Tell the person the findings
      and the reason `still blocking after 3 rounds`. Do not run a 4th round.
    - `3` no engine ran, `4` unverified (tests not run, an engine failed, a

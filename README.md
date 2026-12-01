@@ -61,6 +61,37 @@ secrets. A change to `.xecker/` is always for a person.
 - An invalid policy, no local `main`, or any git failure stops with 64 or 65. It
   never reads as a pass.
 
+### Protected tests
+
+`check` refuses a diff that deletes or weakens the tests guarding it, before the
+test run and before any engine, and prints `file:line weakened_test [xecker]
+rule: summary` for each one:
+
+| Rule | Refused when |
+|---|---|
+| `deleted-test-file` | a test file is deleted, or renamed to a new extension or out of the test names |
+| `deleted-test` | more test declarations are removed than added (per language) |
+| `skipped-test` | a skip marker is added (`skip`, `only`, `xfail`, `@Ignore`, `@Disabled`, bats `skip`, `@skip` tags) |
+| `removed-assertion` | more assertions are removed than added (per language; `Then` lines in `.feature` files count) |
+| `loosened-assertion` | a hunk that removes an assertion adds a known always-true one |
+| `config-outside-scope` | test or CI configuration changes outside `--scope FILE` |
+| `coverage` | `--coverage-cmd` prints a lower number on the change than on the base |
+
+`--scope FILE` is the ticket's declared scope (one glob per line, relative to
+the repo root, from whoever runs the check, never from the branch); with none,
+no test or CI configuration change is allowed. `--bdd-cmd CMD` runs the BDD
+acceptance scenarios in the script, outside the agent under review. A repo that
+does not report coverage passes no `--coverage-cmd` and the output says so.
+
+Limits: the rules are textual and conservative, so a test removed on purpose is
+refused and a person decides. Counts are per language over the whole diff, so
+an unrelated new test offsets one removal, and an edited `Then` line nets to
+zero. Config files are a fixed list (CI files, `jest.config.*`, `pytest.ini`,
+`conftest.py`, `tox.ini`, `setup.cfg`, `.coveragerc`, `jacoco*` and a few more),
+not `package.json` or build files. A path git still quotes is read as a test
+file. The coverage base is a copy without `.git`. Coverage and BDD are
+command-driven, so they hold for any language.
+
 ## Known limits
 
 - Engines only read. The script runs the tests once and gives them the

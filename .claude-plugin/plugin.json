@@ -1,7 +1,7 @@
 {
   "name": "xecker",
   "displayName": "Xecker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Doer does. Xecker checks. Checks the result of a ticket from a clean context (ticket, acceptance criteria, diff, test run) with Claude, Codex and Gemini in parallel, read-only, and blocks the merge with file and line. Engines come from Crosscheck's saved config.",
   "author": {
     "name": "Carlos Cornejo"

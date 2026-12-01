@@ -2,6 +2,32 @@
 
 All notable changes to Xecker. Follows SemVer.
 
+## 0.3.0
+
+Protected tests: a change cannot pass by deleting or weakening the tests that guard it.
+
+- **Deterministic step in `xecker check`**, right after the risk gate and before
+  the criteria, the test run and any engine. A refusal is a `weakened_test`
+  finding from `xecker` (`file:line weakened_test [xecker] rule: ...`), exit 1
+  (2 at round 3), recorded in the same metrics file with its own finding ids, so
+  `xecker mark` works on it. No test command and no engine runs for it.
+- **Rules**: `deleted-test-file`, `deleted-test`, `skipped-test` (skip, only,
+  xfail, `@Ignore`, `@Disabled`, bats `skip`, feature tags), `removed-assertion`,
+  `loosened-assertion`, `config-outside-scope` and `coverage`. A test file
+  renamed out of the tests (new extension or outside the test names) counts as
+  deleted. Per language: shell and bats, TypeScript and JavaScript, Kotlin and
+  Java, Python, Go and `.feature` files.
+- **`--scope FILE`**: the ticket's declared scope, one glob per line, from the
+  harness and never from the branch. Test and CI configuration outside it is
+  refused; with no scope nothing is allowed.
+- **`--coverage-cmd CMD`**: prints one number. It runs on the change and on the
+  oldest common ancestor of main, `--base` and HEAD; a lower number refuses. A
+  repo that does not pass it is told `coverage: not reported by this repo`.
+- **`--bdd-cmd CMD`**: acceptance criteria written as BDD run in the script,
+  outside the engines; a failing run blocks as `unmet_criterion`.
+- The scan reads the diff from the oldest common ancestor of main, `--base` and
+  HEAD, so `--base` cannot hide a deletion.
+
 ## 0.2.0
 
 Risk gate: paths that still need a person.
