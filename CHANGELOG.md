@@ -2,6 +2,51 @@
 
 All notable changes to Xecker. Follows SemVer.
 
+## 0.4.0
+
+Size limit: a change over 400 lines of non-test code or over 15 files is split, not merged.
+
+- **`xecker size [--base REV] [--head REV]`** prints `size: N lines (limit 400), M files (limit 15)`
+  and exits 0, or 1 with `size: needs-split`. It writes no metrics.
+- **In `xecker check`**, right after protected tests and before the criteria, the
+  tests and any engine. Over a limit is a `needs_split` finding from `xecker`
+  with no file or line (`needs-split: 401 lines (limit 400), 6 files (limit 15)`),
+  exit 1 (2 at round 3), in the same metrics file with its own finding id, so
+  `xecker mark` works. Every check also writes a `size` event (lines, files,
+  pins, files whose tests could not be separated, over, override).
+- **What counts**: lines added plus lines deleted in changed files. Never counted,
+  in lines or in files: lockfiles, tests, fixtures, docs (`*.md`, `*.txt`,
+  `docs/`, `LICENSE`, `CHANGELOG`) and what the policy on main declares. The range
+  starts at the oldest common ancestor of main, `--base` and HEAD, so `--base`
+  cannot shrink it. A rename counts as delete plus add. A binary file is one file
+  and no lines, decided from its bytes (not from `.gitattributes`) and not by the
+  branch: binary on both sides, or a new file with an asset extension (`.png`,
+  `.jar`, `.bin`, ...). A NUL byte put into a code file does not hide its lines.
+  `docs/`, `fixtures/`, `testdata/` and `__snapshots__/` excuse only non-code files:
+  a script under `doc/` counts.
+- **Version-pin lines are not counted**: a changed line whose key is exactly
+  `version`, `VERSION` or `__version__` (optionally quoted) with a dotted number
+  as value, so a 2-line bump cannot turn 399 into 401. The output says how many
+  were left out (`version-pin lines not counted: 2`). Other pins (`NODE_VERSION=`,
+  `kotlinVersion = `, dependency versions) are code and count. A file that only
+  changes pins, tests or declared paths is not counted as a file either. Limit: a
+  Cargo `version = "1.0"` under a dependency table reads as a pin.
+- **`size` in `.xecker/policy.json` on main** (a policy with only `size` keeps
+  the default risk classes): `test_paths` and `data_paths` (globs, for example
+  frozen JSON manifests) and `embedded_tests`: `[{"globs": [...], "from": "<ERE>"}]`,
+  where every line from the first match of `from` to the end of the file is test
+  code. Limits: that region is trusted to be tests, so code appended below an
+  unchanged marker is not counted; a marker the branch wrote itself, and any new
+  file in a declared glob, count whole.
+- **Without a declaration** a code file that holds test declarations (`@test`,
+  `def test_`, `@Test`, `it(`, `describe(`, `#[cfg(test)]`, ...) is counted whole
+  and listed: `size: tests inside code files could not be separated: a, b`.
+- **Override**: `check --size-ok-by NAME --size-reason TEXT`, both required (a
+  generic name such as `claude` or `bot`, or a reason under 10 characters, is exit
+  64, before anything is written). An accepted override goes to the `size` event
+  and `xecker stats` shows `size_overrides`. The name is self-reported.
+- `.paths` is optional in the policy file.
+
 ## 0.3.0
 
 Protected tests: a change cannot pass by deleting or weakening the tests that guard it.

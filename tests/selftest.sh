@@ -595,6 +595,153 @@ check "passing bdd command: exit 0" "$rc" 0
 mkenv; set_all unmet; chk --bdd-cmd false
 check "bdd failure keeps the engines' unmet criteria" "$(hasF "$T/out" ' is unmet')" yes
 
+# ---- 14. size limit -----------------------------------------------------------
+# The fixture branch already changes src/greet.sh by one line, so every count below is that plus the case.
+gen() { awk -v n="$1" -v p="${2:-code}" 'BEGIN { for (i = 1; i <= n; i++) print "x" i " = " i " # " p }'; } # count [tag]
+sizeev() { jq -rs "map(select(.event == \"size\")) | last | $1" "$T/st/metrics.jsonl"; }
+sized() { # name lines files: the size line and a passing check
+  check "$1: counts" "$(hasF "$T/out" "size: $2 lines (limit 400), $3 files (limit 15)")" yes
+}
+split_blocked() { # name
+  check "$1: exit 1" "$rc" 1
+  check "$1: typed finding" "$(hasF "$T/out" '(no location) needs_split [xecker] needs-split: ')" yes
+  check "$1: no engine started" "$([ -e "$T/stubs/claude.start" ] && echo yes || echo no)" no
+}
+unseparated_has() { grep 'could not be separated' "$T/out" | grep -qF -- "$2" && echo yes || echo no; }
+
+# criterion 1: the limits and both counts
+mkenv; put_feat src/a.sh "$(gen 399)"; chk
+check "400 lines pass: exit 0" "$rc" 0; sized "400 lines" 400 2
+mkenv; put_feat src/a.sh "$(gen 400)"; chk --test-cmd "touch $T/ran"
+split_blocked "401 lines"; sized "401 lines" 401 2
+check "401 lines: reason has both counts" "$(hasF "$T/out" 'needs-split: 401 lines (limit 400), 2 files (limit 15)')" yes
+check "401 lines: no test command ran" "$([ -e "$T/ran" ] && echo yes || echo no)" no
+check "401 lines: metrics outcome" "$(last_metric .outcome)" blocked
+check "401 lines: finding is typed, without a location" "$(last_metric '.findings[0] | [.id, .type, .file, .line, .blocking, (.engines | join(","))] | @csv')" '1,"needs_split",,,true,"xecker"'
+check "401 lines: size event" "$(sizeev '[.lines, .files, .over, .override] | @csv')" '401,2,true,'
+runS="$(head -n 1 "$T/out" | sed 's/xecker-run: //')"; run_x mark "$runS" 1 real
+check "a needs-split finding can be marked" "$rc" 0
+mkenv; put_feat src/a.sh "$(gen 400)"; chk --round 3
+check "round 3 needs-split escalates" "$rc" 2
+mkenv; for i in $(seq 1 14); do put_feat "src/f$i.sh" "x"; done; chk
+check "15 files pass" "$rc" 0; sized "15 files" 15 15
+mkenv; for i in $(seq 1 15); do put_feat "src/f$i.sh" "x"; done; chk
+split_blocked "16 files"; sized "16 files" 16 16
+check "16 files: reason names the files" "$(hasF "$T/out" '16 files (limit 15)')" yes
+
+# lockfiles, tests, fixtures and docs are excluded, in lines and in files
+mkenv; put_feat package-lock.json "$(gen 600)"; put_feat src/cart.test.ts "$(gen 600)"; put_feat fixtures/case.json "$(gen 600)"
+put_feat docs/guide.md "$(gen 600)"; put_feat CHANGELOG.md "$(gen 600)"; put_feat tests/run.sh "$(gen 600)"; chk
+check "exclusions: exit 0" "$rc" 0; sized "exclusions" 1 1
+
+# the repo declares test paths and data paths in the policy on main
+POLICY_SIZE='{"size":{"test_paths":["checks/*"],"data_paths":["manifests/*.json"]}}'
+mkenv; put_main .xecker/policy.json "$POLICY_SIZE"; put_feat manifests/cases.json "$(gen 500)"; put_feat checks/a.sh "$(gen 500)"; chk
+check "declared paths: exit 0" "$rc" 0; sized "declared paths" 1 1
+mkenv; put_feat manifests/cases.json "$(gen 500)"; put_feat checks/a.sh "$(gen 500)"; chk
+split_blocked "undeclared paths"; sized "undeclared paths" 1001 3
+mkenv; put_feat .xecker/policy.json "$POLICY_SIZE"; put_feat manifests/cases.json "$(gen 500)"; chk
+check "the branch cannot declare its own paths: still blocked" "$rc" 1
+check "a policy with only size keeps the default gate classes" "$(mkenv; put_main .xecker/policy.json "$POLICY_SIZE"; put_feat auth/x y; chk; hasF "$T/out" 'gate: needs-human auth: auth/x')" yes
+
+# criterion 2: tests inside a code file
+EMB='{"size":{"embedded_tests":[{"globs":["lib/calc.py"],"from":"^# ---- tests"}]}}'
+CALC_CODE="$(gen 10)"; CALC_TESTS=$'# ---- tests\ndef test_a():\n    pass'
+mkenv; put_main .xecker/policy.json "$EMB"; put_main lib/calc.py "$CALC_CODE"$'\n'"$CALC_TESTS"
+put_feat lib/calc.py "$(gen 13)"$'\n'"$CALC_TESTS"$'\n'"$(gen 450 test)"; chk
+check "declared embedded tests: exit 0" "$rc" 0; sized "declared embedded tests" 4 2
+mkenv; put_main lib/calc.py "$CALC_CODE"$'\n'"$CALC_TESTS"
+put_feat lib/calc.py "$(gen 13)"$'\n'"$CALC_TESTS"$'\n'"$(gen 450 test)"; chk
+split_blocked "undeclared embedded tests"; sized "undeclared embedded tests" 454 2
+check "undeclared: the count says it could not separate" "$(unseparated_has x lib/calc.py)" yes
+mkenv; put_main .xecker/policy.json "$EMB"; put_main lib/calc.py "$CALC_CODE"$'\n'"$CALC_TESTS"; put_feat lib/calc.py "$CALC_CODE"; chk
+check "deleted test lines use the base marker" "$rc" 0; sized "deleted test lines" 1 1
+mkenv; put_main .xecker/policy.json "$EMB"; put_main lib/calc.py "$CALC_CODE"
+put_feat lib/calc.py "$CALC_CODE"$'\n'"$CALC_TESTS"$'\n'"$(gen 450)"; chk
+split_blocked "a marker the branch added"
+check "a marker the branch added: file listed as not separable" "$(unseparated_has x lib/calc.py)" yes
+mkenv; put_main .xecker/policy.json "$EMB"; put_feat lib/calc.py "$CALC_CODE"$'\n'"$CALC_TESTS"$'\n'"$(gen 450)"; chk
+split_blocked "a new file in a declared glob counts whole"
+mkenv; put_feat lib/k.js $'describe("x", () => {\n  it("y", () => {})\n})'; put_feat lib/m.rs $'#[cfg(test)]\nmod tests {}'; chk
+check "indented and Rust test declarations are found" "$(unseparated_has x lib/k.js)$(unseparated_has x lib/m.rs)" yesyes
+mkenv; put_feat lib/plain.sh "$(gen 3)"; chk
+check "no test declarations: nothing to separate" "$(hasF "$T/out" 'could not be separated')" no
+
+# version pins: the project's own version line is not counted, a dependency pin is
+PKG=$'{\n  "name": "demo",\n  "version": "0.1.0",\n  "x": 1\n}'
+mkenv; put_main package.json "$PKG"; put_feat package.json "${PKG/0.1.0/0.2.0}"; put_feat src/a.sh "$(gen 399)"; chk
+check "399 lines plus a version bump: exit 0" "$rc" 0; sized "version bump" 400 2
+check "the pin lines are reported" "$(hasF "$T/out" 'version-pin lines not counted: 2')" yes
+mkenv; put_main package.json "$PKG"; put_feat package.json "${PKG/0.1.0/0.2.0}"; chk
+sized "only a bump: not a file" 1 1
+mkenv; put_main build.gradle 'kotlinVersion = "1.9.0"'; put_feat build.gradle 'kotlinVersion = "1.9.1"'; put_main run.env 'NODE_VERSION=20.1.0'; put_feat run.env 'NODE_VERSION=20.2.0'; chk
+sized "dependency pins count" 5 3
+
+# renames count as delete plus add, and a gitattributes rule cannot hide lines
+mkenv; put_main src/old.sh "$(gen 201)"; git_ mv src/old.sh src/new.sh; git_ commit -q -m mv; chk
+sized "rename" 403 3
+mkenv; put_feat .gitattributes '* -diff'; put_feat src/a.sh "$(gen 400)"; chk
+split_blocked "-diff attribute"
+mkenv; put_feat .gitattributes 'src/a.sh binary'; put_feat src/a.sh "$(gen 400)"; chk
+split_blocked "binary attribute"
+mkenv; { printf '\0'; gen 500; } >"$T/repo/logo.bin"; git_ add -A; git_ commit -q -m bin; chk
+check "a real binary file: exit 0" "$rc" 0; sized "binary file" 1 2
+mkenv; put_main src/a.sh "$(gen 50)"; { gen 50; printf '\0'; gen 600; } >"$T/repo/src/a.sh"; git_ add -A; git_ commit -q -m nul; chk
+split_blocked "a NUL byte added to an existing code file"
+mkenv; { printf '\0'; gen 600; } >"$T/repo/src/new.sh"; git_ add -A; git_ commit -q -m nul; chk
+split_blocked "a new code file that starts with a NUL byte"
+mkenv; mkdir -p "$T/repo/img"; { printf '\0'; gen 500; } >"$T/repo/img/logo.png"; git_ add -A; git_ commit -q -m png; chk
+check "a new image is not counted as lines" "$rc" 0; sized "new image" 1 2
+# code is code wherever it sits; only non-code files are excused by their folder
+mkenv; put_feat doc/x.sh "$(gen 400)"; chk
+split_blocked "code under doc/"
+mkenv; put_feat fixtures/helper.py "$(gen 400)"; chk
+split_blocked "code under fixtures/"
+mkenv; put_feat docs/diagram.svg "$(gen 400)"; chk
+check "a non-code file under docs/ is excluded" "$rc" 0
+# a mode change alone is not a file, a new file in a declared glob with no marker is not noise
+mkenv; put_main src/run.sh "$(gen 5)"; chmod +x "$T/repo/src/run.sh"; git_ commit -q -am mode; chk
+sized "mode-only change" 1 1
+mkenv; put_main .xecker/policy.json "$EMB"; put_feat lib/calc.py "$CALC_CODE"; chk
+check "new declared file without a marker: not listed" "$(hasF "$T/out" 'could not be separated')" no
+
+# criterion 3: an override needs a named person and a reason
+mkenv; put_feat src/a.sh "$(gen 400)"; chk --size-ok-by "Ana Perez" --size-reason "generated data, reviewed by hand"
+check "override: exit 0" "$rc" 0
+check "override: output names the person" "$(hasF "$T/out" 'accepted by Ana Perez')" yes
+check "override: person and reason in the metrics log" "$(sizeev '[.override.by, .override.reason, .over] | @csv')" '"Ana Perez","generated data, reviewed by hand",true'
+run_x stats
+check "stats counts the overrides" "$(jq .size_overrides "$T/out")" 1
+mkenv; put_feat src/a.sh "$(gen 3)"; chk --size-ok-by "Ana Perez" --size-reason "generated data, reviewed by hand"
+check "override not needed: not logged as used" "$(sizeev '.override')" null
+for bad in "--size-ok-by" "--size-reason" "--size-ok-by Ana --size-reason x" "--size-ok-by Ana" "--size-reason long-enough-reason" \
+    "--size-ok-by Claude --size-reason long-enough-reason" "--size-ok-by Claude-Code --size-reason long-enough-reason" "--size-ok-by  --size-reason long-enough-reason" "--size-ok-by BOT --size-reason long-enough-reason"; do
+  mkenv; put_feat src/a.sh "$(gen 400)"; set -f; chk $bad; set +f
+  check "override [$bad]: 64" "$rc" 64
+  check "override [$bad]: nothing written" "$([ -e "$T/st/metrics.jsonl" ] && echo yes || echo no)" no
+done
+
+# policy validation: an invalid size section stops everything, like the rest of the policy
+for bad in '{"size":{"test_paths":"x"}}' '{"size":{"data_paths":["/abs"]}}' '{"size":{"embedded_tests":[{"globs":["a"],"from":""}]}}' \
+    '{"size":{"embedded_tests":[{"globs":["a"],"from":"("}]}}' '{"size":{"embedded_tests":[{"globs":[],"from":"x"}]}}' '{"size":[]}'; do
+  mkenv; put_main .xecker/policy.json "$bad"; put_feat src/a.sh y; chk
+  check "invalid size policy $bad: 65" "$rc" 65
+done
+
+# xecker size on its own: same counts, read-only
+mkenv; put_feat src/a.sh "$(gen 400)"; run_x size --base main
+check "size: over exits 1" "$rc" 1; sized "size command" 401 2
+check "size: says needs-split" "$(hasF "$T/out" 'size: needs-split')" yes
+check "size writes no metrics" "$([ -e "$T/st/metrics.jsonl" ] && echo yes || echo no)" no
+mkenv; run_x size
+check "size: within the limits exits 0" "$rc" 0; sized "size command within" 1 1
+mkenv; put_feat src/a.sh "$(gen 400)"; run_x size --base main --head main
+check "size: an empty range passes" "$rc" 0
+mkenv; put_feat src/a.sh "$(gen 400)"; run_x size --base nosuchrev
+check "size: unknown revision is 64" "$rc" 64
+mkenv; put_feat src/a.sh "$(gen 400)"; git_ checkout -q -b more; put_feat src/b.sh x; run_x size --base HEAD~1 --head HEAD
+check "size: --base cannot hide earlier commits" "$rc" 1
+
 # ---- 11. no real model -------------------------------------------------------
 check "stubs only on PATH" "$(for t in claude codex agy; do [ "$(head -c 9 "$T/bin/$t")" = "#!/bin/ba" ] || echo real; done | wc -l | tr -d ' ')" 0
 

@@ -4,6 +4,7 @@
 #                [--scope FILE] [--coverage-cmd CMD] [--bdd-cmd CMD]   (protected tests, see README)
 #   xecker mark RUN N real|false | revert RUN | stats | --config get
 #   xecker gate [--base REV] [--head REV] | gate-report   (risk gate, policy from main)
+#   xecker size [--base REV] [--head REV]   (size limit; check takes --size-ok-by NAME --size-reason TEXT)
 # Exit: 0 pass, 1 blocked, 2 escalated (round 3 still blocked), 3 no engine ran,
 # 4 unverified (never a pass), 5 needs a person (gate, enforce mode),
 # 64 bad input, 65 bad config, 66 no timeout binary.
@@ -173,14 +174,28 @@ load_policy() { # sets POLICY; a broken policy stops everything, observe mode in
     raw="$(git show "$POLICY_REF:$POLICY_PATH")" || die "cannot read $POLICY_PATH on main"
     POLICY="$(jq -c . <<<"$raw" 2>/dev/null)" && [ -n "$POLICY" ] || die "$POLICY_PATH on main is not valid JSON" 65
   else POLICY="$(jq -c '.paths |= map(.exit = {merges: 20})' <<<"$DEFAULT_POLICY")"; fi
+  # A policy that only declares "size" keeps the default classes.
+  POLICY="$(jq -c --argjson d "$(jq -c '.paths | map(.exit = {merges: 20})' <<<"$DEFAULT_POLICY")" \
+    'if type == "object" and (has("paths") | not) then .paths = $d else . end' <<<"$POLICY")"
   # One document; a glob with a leading "/" or "./" could never match, so it is refused instead of failing open.
-  jq -es 'length == 1 and (.[0] | type == "object" and (if has("mode") then .mode | IN("observe", "enforce") else true end)
+  jq -es 'def glob: type == "string" and test("^[^/\t\n][^\t\n]*$") and (startswith("./") | not);
+    length == 1 and (.[0] | type == "object" and (if has("mode") then .mode | IN("observe", "enforce") else true end)
+    and ((.size // {}) | type == "object"
+      and all((.test_paths // []), (.data_paths // []); type == "array" and all(.[]; glob))
+      and ((.embedded_tests // []) | type == "array" and all(.[]; type == "object"
+        and (.globs | type == "array" and length > 0 and all(.[]; glob))
+        and (.from | type == "string" and length > 0 and test("[\t\n]") == false))))
     and (.paths | type == "array")
     and ([.paths[].id] | length == (unique | length))
     and all(.paths[]; (.id | type == "string" and test("^[a-z0-9-]+$") and . != "policy")
       and (.globs | type == "array" and length > 0 and all(.[]; type == "string" and test("^[^/\t\n][^\t\n]*$") and (startswith("./") | not)))
       and (.exit.merges | type == "number" and . >= 1 and . == floor)))' <<<"$POLICY" >/dev/null 2>&1 \
-    || die "$POLICY_PATH on main is invalid (mode observe|enforce, paths with unique ids, globs, exit.merges >= 1)" 65
+    || die "$POLICY_PATH on main is invalid (mode observe|enforce, paths with unique ids, globs, exit.merges >= 1, a valid size section)" 65
+  # A "from" is matched by grep -E, so it is checked by grep -E too: status 2 is a bad expression, 1 only "no match".
+  local from
+  while IFS= read -r from; do
+    grep -E -e "$from" </dev/null >/dev/null 2>&1; [ $? -ne 2 ] || die "$POLICY_PATH on main: size.embedded_tests from is not a valid expression: $from" 65
+  done < <(jq -r '(.size.embedded_tests // [])[].from' <<<"$POLICY")
   # The policy class is built in: editing .xecker is always for a person, and it has no exit criterion.
   POLICY="$(jq -c '.mode //= "observe" | .paths += [{id: "policy", globs: [".xecker", ".xecker/*"], exit: null}]' <<<"$POLICY")"
 }
@@ -407,6 +422,171 @@ protected_tests() {
   fi
 }
 
+# ---- size limit ----------------------------------------------------------------
+# A change over 400 counted lines or 15 files is split, not merged. Excluded and never counted: lockfiles,
+# tests, fixtures, docs, and what the policy on main declares (size.test_paths, size.data_paths). Lines are
+# added plus deleted. The project's own version line is not counted (a bump must not tip a change over).
+SIZE_MAX_LINES=400
+SIZE_MAX_FILES=15
+SIZE_EXCLUDE_RE='(^|/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|Pipfile\.lock|uv\.lock|go\.sum|Gemfile\.lock|composer\.lock|Podfile\.lock|packages\.lock\.json|flake\.lock)$|\.(lock|lockfile)$|\.(md|mdx|rst|txt|adoc)$|(^|/)(LICENSE|COPYING|NOTICE|CHANGELOG)[^/]*$'
+# Folders that hold docs and frozen data excuse only what is not code: code moved into doc/ still counts.
+SIZE_DIR_RE='(^|/)(fixtures?|testdata|__snapshots__|__fixtures__|docs?)/'
+SIZE_CODE_RE='\.(sh|bash|zsh|py|js|jsx|mjs|cjs|ts|tsx|kt|kts|java|go|rb|rs|swift|c|cc|cpp|h|hpp|cs|php|scala|pl|lua|sql|gradle|ps1)$'
+# A new file with a NUL byte is only an asset when it looks like one; a code file cannot hide behind a NUL.
+SIZE_ASSET_RE='\.(png|jpe?g|gif|webp|ico|bmp|pdf|zip|gz|tgz|jar|aar|woff2?|ttf|otf|mp3|mp4|mov|bin|so|dylib|a|class|keystore|jks|apk)$'
+SIZE_PIN_RE='^[[:blank:]]*["'"'"']?(version|VERSION|__version__)["'"'"']?[[:blank:]]*[:=][[:blank:]]*["'"'"']?v?[0-9]+(\.[0-9A-Za-z+-]+)+["'"'"']?,?[[:blank:]]*$'
+SIZE_DECL_RE='^[[:blank:]]*(@test[[:blank:]]|@Test([[:blank:](]|$)|def[[:blank:]]+test_|func[[:blank:]]+Test|(it|test|describe)(\.[a-z]+)?\(|#\[(cfg\()?test)'
+
+# Counts lines per file in one awk pass over the diff (two reads: the first finds the files whose test
+# marker the branch itself wrote, which are then counted whole). Marks file rows: path, old marker line,
+# new marker line, 1 for a new file (0 marker lines mean no test region on that side).
+# ponytail: a rename is counted as delete plus add, the conservative side; add -M handling if it bites.
+IFS= read -r -d '' SIZE_AWK <<'AWK'
+BEGIN {
+  while ((getline row < ENVIRON["MARKS"]) > 0) { split(row, m, "\t"); mo[m[1]] = m[2] + 0; mn[m[1]] = m[3] + 0; if (m[4] == 1) forced[m[1]] = 1 }
+  while ((getline row < ENVIRON["BINS"]) > 0) isbin[row] = 1
+  while ((getline row < ENVIRON["COUNTED"]) > 0) counted[row] = 1
+  pin = ENVIRON["PIN_RE"]
+}
+FNR == 1 { pass = (NR == FNR) ? 1 : 2; inhdr = 0 }
+/^diff --git / { inhdr = 1; next }
+inhdr && /^--- / { oldp = substr($0, 5); next }
+inhdr && /^\+\+\+ / {
+  newp = substr($0, 5); sub(/\t$/, "", newp); sub(/\t$/, "", oldp)
+  file = (newp == "/dev/null") ? oldp : newp; sub(/^"?[ab]\//, "", file); next
+}
+/^@@ / {
+  inhdr = 0; s = $0; sub(/^@@ -/, "", s); split(s, p, " "); split(p[1], o, ","); split(substr(p[2], 2), n, ",")
+  oline = o[1] + 0; nline = n[1] + 0; seen[file] = 1; next
+}
+inhdr || !/^[-+]/ || !(file in counted) { next }
+{
+  sign = substr($0, 1, 1); text = substr($0, 2)
+  if (sign == "-") { ln = oline++; mk = mo[file] } else { ln = nline++; mk = mn[file] }
+  if (pass == 1) { if (sign == "+" && mk > 0 && ln == mk) forced[file] = 1; next }
+  if (file in isbin) next
+  # a marker line the branch wrote proves nothing about where its tests are
+  # ponytail: everything below a declared marker is trusted to be tests, so code appended there is not counted
+  if (mk > 0 && ln >= mk && !(file in forced)) next
+  if (text ~ pin) { pins++; next }
+  lines++; code[file]++
+}
+END {
+  for (f in code) files++
+  for (f in isbin) if (f in seen) files++ # a mode change alone is not a file
+  print (lines + 0) "\t" (pins + 0) "\t" (files + 0)
+  for (f in forced) print "F\t" f
+}
+AWK
+
+has_nul() { # rev path: succeeds when the first 8000 bytes (git's own rule) hold a NUL byte
+  git show "$1:$2" 2>/dev/null | head -c 8000 >"$work/size-probe"
+  [ "$(LC_ALL=C tr -d '\000' <"$work/size-probe" | wc -c | tr -d ' ')" != "$(wc -c <"$work/size-probe" | tr -d ' ')" ]
+}
+
+# Leaves $SIZE: {lines, files, pins, unseparated, over}. base and head are revisions; the range starts at
+# the oldest common ancestor of main, base and head, so --base cannot shrink the count.
+size_scan() {
+  local base="$1" head="$2" mb path glob from old new rev hit side kept=0
+  git rev-parse --verify -q "$base^{commit}" >/dev/null && git rev-parse --verify -q "$head^{commit}" >/dev/null \
+    || die "unknown revision for the size check: $base or $head"
+  mb="$(git merge-base --octopus "$POLICY_REF" "$base" "$head")" || die "no common ancestor of main, $base and $head"
+  git -c core.quotePath=false diff --name-only -z --no-renames "$mb" "$head" >"$work/size-names.z" || die "git diff failed for $mb..$head"
+  jq -r '.size // {} | ((.test_paths // []) + (.data_paths // []))[]' <<<"$POLICY" >"$work/size-globs"
+  jq -r '(.size.embedded_tests // [])[] | .from as $f | .globs[] | "\($f)\t\(.)"' <<<"$POLICY" >"$work/size-embedded"
+  : >"$work/size-files"; : >"$work/size-marks"; : >"$work/size-bins"; : >"$work/size-nosep"
+  shopt -s nocasematch
+  while IFS= read -r -d '' path; do
+    hit=0
+    [[ $path =~ $SIZE_EXCLUDE_RE || $path =~ $PT_TEST_RE ]] && hit=1
+    [[ $path =~ $SIZE_DIR_RE && ! $path =~ $SIZE_CODE_RE ]] && hit=1
+    while [ "$hit" = 0 ] && IFS= read -r glob; do glob_match "$path" "$glob" && hit=1; done <"$work/size-globs"
+    [ "$hit" = 1 ] && continue
+    printf '%s\n' "$path" >>"$work/size-files"; kept=$((kept + 1))
+    # Binary is decided from the bytes, never from the diff or attributes, and the branch cannot choose it: a file
+    # already binary on both sides, or a new one that looks like an asset. A NUL put into code leaves it counted.
+    if has_nul "$head" "$path"; then side=head; elif git cat-file -e "$head:$path" 2>/dev/null; then side=none; else side=gone; fi
+    if { [ "$side" = head ] && { has_nul "$mb" "$path" || { ! git cat-file -e "$mb:$path" 2>/dev/null && [[ $path =~ $SIZE_ASSET_RE ]]; }; }; } \
+      || { [ "$side" = gone ] && has_nul "$mb" "$path" && [[ $path =~ $SIZE_ASSET_RE ]]; }; then
+      printf '%s\n' "$path" >>"$work/size-bins"; continue
+    fi
+    hit=0
+    while IFS=$'\t' read -r from glob; do
+      glob_match "$path" "$glob" || continue
+      old="$(git show "$mb:$path" 2>/dev/null | grep -nE -e "$from" | head -n 1 | cut -d: -f1)"
+      new="$(git show "$head:$path" 2>/dev/null | grep -nE -e "$from" | head -n 1 | cut -d: -f1)"
+      # a new file wrote its own marker, so it counts whole (and is listed when it has one)
+      git cat-file -e "$mb:$path" 2>/dev/null && side=0 || { [ -n "$new" ] && side=1 || side=0; }
+      printf '%s\t%s\t%s\t%s\n' "$path" "${old:-0}" "${new:-0}" "$side" >>"$work/size-marks"
+      hit=1; break
+    done <"$work/size-embedded"
+    if [ "$hit" = 0 ]; then # tests may live in this file and nobody said where
+      git cat-file -e "$head:$path" 2>/dev/null && rev="$head" || rev="$mb"
+      git show "$rev:$path" 2>/dev/null | grep -qE -e "$SIZE_DECL_RE" && printf '%s\n' "$path" >>"$work/size-nosep"
+    fi
+  done <"$work/size-names.z"
+  shopt -u nocasematch
+  local counts; counts="$(printf '0\t0\t0')"
+  if [ "$kept" -gt 0 ]; then
+    # --text: a .gitattributes on the branch must not turn code into "Binary files differ".
+    git -c core.quotePath=false diff --text --no-renames --no-color --no-ext-diff -U0 "$mb" "$head" >"$work/size.diff" \
+      || die "git diff failed for $mb..$head"
+    COUNTED="$work/size-files" MARKS="$work/size-marks" BINS="$work/size-bins" PIN_RE="$SIZE_PIN_RE" awk "$SIZE_AWK" "$work/size.diff" "$work/size.diff" >"$work/size-counts" \
+      || die "cannot count the diff"
+    counts="$(head -n 1 "$work/size-counts")"
+    awk -F'\t' '$1 == "F" { print $2 }' "$work/size-counts" >>"$work/size-nosep"
+  fi
+  SIZE="$(jq -nc --arg c "$counts" --argjson ml "$SIZE_MAX_LINES" --argjson mf "$SIZE_MAX_FILES" \
+    --argjson sep "$(jq -Rsc 'split("\n") | map(select(length > 0)) | unique' "$work/size-nosep")" '
+    ($c | split("\t") | map(tonumber)) as $n
+    | {lines: $n[0], files: $n[2], pins: $n[1], unseparated: $sep, over: ($n[0] > $ml or $n[2] > $mf)}')"
+}
+size_print() {
+  jq -r --argjson ml "$SIZE_MAX_LINES" --argjson mf "$SIZE_MAX_FILES" '
+    "size: \(.lines) lines (limit \($ml)), \(.files) files (limit \($mf))",
+    (if .pins > 0 then "size: version-pin lines not counted: \(.pins)" else empty end),
+    (if (.unseparated | length) > 0 then "size: tests inside code files could not be separated: \(.unseparated | join(", "))" else empty end)' <<<"$SIZE"
+}
+
+# Runs after protected tests. Over the limit with no override adds a needs-split row to the refusals; an
+# override (named person and reason, validated before anything ran) is written to the size event.
+# ponytail: the name is self-reported, like ticket ids; the person reading the metrics is the control.
+size_step() {
+  local override=null
+  size_scan "$base" HEAD
+  size_print
+  if [ "$(jq -r .over <<<"$SIZE")" = true ] && [ -n "$size_by" ]; then
+    override="$(jq -nc --arg by "$size_by" --arg reason "$size_reason" '{by: $by, reason: $reason}')"
+    echo "size: over the limit, accepted by $size_by: $size_reason"
+  fi
+  append_metric "$(jq -nc --arg run "$run_id" --arg repo "$ROOT" --arg ticket "$ticket_id" --argjson s "$SIZE" --argjson o "$override" \
+    '{event: "size", run: $run, repo: $repo, ticket: $ticket, ts: (now | todate)} + $s + {override: $o}')"
+  if [ "$(jq -r .over <<<"$SIZE")" = true ] && [ "$override" = null ]; then
+    jq -r --argjson ml "$SIZE_MAX_LINES" --argjson mf "$SIZE_MAX_FILES" '
+      "needs-split\t\t\tneeds-split: \(.lines) lines (limit \($ml)), \(.files) files (limit \($mf))"
+      + (if (.unseparated | length) > 0 then "; tests inside code files could not be separated: \(.unseparated | join(", "))" else "" end)' <<<"$SIZE" >>"$work/pt-found"
+  fi
+}
+
+cmd_size() { # [--base REV] [--head REV]: read-only, writes no metrics
+  local base=main head=HEAD
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base) [ $# -ge 2 ] || die "--base needs a revision"; base="$2"; shift 2 ;;
+      --head) [ $# -ge 2 ] || die "--head needs a revision"; head="$2"; shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "not inside a git repository"
+  cd "$ROOT" || exit 64
+  work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+  load_policy
+  size_scan "$base" "$head"
+  size_print
+  [ "$(jq -r .over <<<"$SIZE")" = true ] && { echo "size: needs-split"; exit 1; }
+  echo "size: pass"
+}
+
 # Findings, the RESULT line and its reason, for a verdict {outcome, reason, findings}.
 print_verdict() {
   jq -r '.findings[] | (if .file == null then "(no location)" elif .line == null then .file else "\(.file):\(.line)" end) as $w
@@ -417,8 +597,11 @@ print_verdict() {
 
 cmd_check() {
   local ticket_id="" ticket="" criteria="" base=main diff_file="" test_cmd="" round=1 scope_file="" coverage_cmd="" bdd_cmd="" line
+  local size_by="" size_reason="" size_flags=0
   while [ $# -gt 0 ]; do
     case "$1" in
+      --size-ok-by) [ $# -ge 2 ] || die "--size-ok-by needs a name"; size_by="$2"; size_flags=$((size_flags + 1)); shift 2 ;;
+      --size-reason) [ $# -ge 2 ] || die "--size-reason needs a reason"; size_reason="$2"; size_flags=$((size_flags + 10)); shift 2 ;;
       --ticket-id) ticket_id="${2:-}"; shift 2 ;; --ticket) ticket="${2:-}"; shift 2 ;;
       --criteria) criteria="${2:-}"; shift 2 ;; --base) base="${2:-}"; shift 2 ;;
       --diff) diff_file="${2:-}"; shift 2 ;; --test-cmd) test_cmd="${2:-}"; shift 2 ;;
@@ -430,6 +613,17 @@ cmd_check() {
   [ -n "$ticket_id" ] || die "--ticket-id is required"
   [ -r "$ticket" ] || die "--ticket FILE is required and must be readable"
   [[ "$round" =~ ^[1-3]$ ]] || die "--round must be 1, 2 or 3"
+  # A size override is a named person and a reason, together, checked before anything is written.
+  if [ "$size_flags" -ne 0 ]; then
+    [ "$size_flags" -eq 11 ] || die "--size-ok-by and --size-reason go together"
+    size_by="$(printf '%s' "$size_by" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    size_reason="$(printf '%s' "$size_reason" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$size_by" ] || die "--size-ok-by needs the name of a person"
+    case "$(printf '%s' "$size_by" | tr '[:upper:]' '[:lower:]')" in
+      agent* | bot | ai | ci | automation | claude* | codex* | gemini* | none | unknown | n/a | me | self) die "--size-ok-by needs the name of a person, not $size_by" ;;
+    esac
+    [ "${#size_reason}" -ge 10 ] || die "--size-reason needs a real reason (at least 10 characters)"
+  fi
   SCOPE_GLOBS=() # the ticket's declared scope: globs from the harness, never read from the branch
   if [ -n "$scope_file" ]; then
     [ -r "$scope_file" ] || die "--scope FILE must be readable"
@@ -471,12 +665,17 @@ cmd_check() {
 
   # Protected tests next: a change that weakens its own tests is refused before the tests or any engine run.
   protected_tests
+  [ -s "$work/pt-found" ] || echo "protected tests: pass"
+  # Then the size limit; its refusal joins the protected-tests ones, so both are reported at once.
+  size_step
   if [ -s "$work/pt-found" ]; then
     local refusal
     refusal="$(jq -Rsc --argjson round "$round" '
       [split("\n")[] | select(length > 0) | split("\t")] | to_entries
-      | map({id: (.key + 1), type: "weakened_test", file: .value[1], line: (.value[2] | if . == "" then null else tonumber end),
-             summary: "\(.value[0]): \(.value[3])", unverified: false, engines: ["xecker"], blocking: true}) as $f
+      | map(.value as $r | {id: (.key + 1), type: (if $r[0] == "needs-split" then "needs_split" else "weakened_test" end),
+             file: ($r[1] | if . == "" then null else . end), line: ($r[2] | if . == "" then null else tonumber end),
+             summary: (if $r[0] == "needs-split" then $r[3] else "\($r[0]): \($r[3])" end),
+             unverified: false, engines: ["xecker"], blocking: true}) as $f
       | if $round >= 3 then {outcome: "escalated", reason: "still blocking after 3 rounds", reasons: [], findings: $f}
         else {outcome: "blocked", reason: null, reasons: [], findings: $f} end' "$work/pt-found")"
     print_verdict "$refusal"
@@ -484,7 +683,6 @@ cmd_check() {
     [ "$round" -ge 3 ] && exit 2
     exit 1
   fi
-  echo "protected tests: pass"
 
   # Criteria get ids AC-1.. so every engine must account for each one.
   local nc=0
@@ -641,6 +839,7 @@ cmd_stats() {
                   unmarked: ($total - ($marks | length))},
        escalations: ($runs | map(select(.escalation_reason != null)) | reduce .[] as $r ({}; .[$r.escalation_reason] += 1)),
        reverts: ([.[] | select(.event == "revert") | .run] | unique | length),
+       size_overrides: ([.[] | select(.event == "size" and .override != null)] | length),
        engines: ($runs | map(.engines | to_entries[] | select(.value.status == "ok")) | group_by(.key)
          | map({key: .[0].key, value: {runs: length, seconds: (map(.value.seconds) | add),
              cost_usd: ((map(.value.cost_usd | select(. != null)) | if length == 0 then null else ((add * 10000 | round) / 10000) end)),
@@ -654,7 +853,8 @@ case "${1:-}" in
   revert) shift; cmd_revert "$@" ;;
   stats) cmd_stats ;;
   gate) shift; cmd_gate "$@" ;;
+  size) shift; cmd_size "$@" ;;
   gate-report) cmd_gate_report ;;
   --config) [ "${2:-}" = get ] || die "usage: xecker --config get"; load_config; echo "$CONFIG" | jq '{engines, models: (.cfg | map_values(.model)), efforts: (.cfg | map_values(.effort))}' ;;
-  *) die "usage: xecker check|mark|revert|stats|gate|gate-report|--config get" ;;
+  *) die "usage: xecker check|mark|revert|stats|gate|gate-report|size|--config get" ;;
 esac

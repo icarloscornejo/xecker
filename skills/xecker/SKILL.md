@@ -32,6 +32,10 @@ output of one test run that the script itself makes. They are read-only.
      `weakened_test [xecker]` finding (protected tests: a deleted, skipped or
      loosened test, config outside the scope, lower coverage) is fixed by
      restoring the test, never by changing the scope or the check.
+     A `needs_split [xecker]` finding (the change is over 400 counted lines or
+     15 files) is fixed by splitting the change into smaller ones. Never pass
+     `--size-ok-by` yourself: an override is a named person's decision, given to
+     you by that person with a reason.
    - `2` escalated (round 3 still blocked): stop. Tell the person the findings
      and the reason `still blocking after 3 rounds`. Do not run a 4th round.
    - `3` no engine ran, `4` unverified (tests not run, an engine failed, a

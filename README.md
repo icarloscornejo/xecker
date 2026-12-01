@@ -92,6 +92,29 @@ not `package.json` or build files. A path git still quotes is read as a test
 file. The coverage base is a copy without `.git`. Coverage and BDD are
 command-driven, so they hold for any language.
 
+### Size limit
+
+`xecker size [--base REV] [--head REV]` and `check` count the change: lines
+added plus deleted, in files that are not lockfiles, tests, fixtures, docs or
+declared in the policy. Over **400 lines** or **15 files** it is `needs-split`:
+`check` prints `(no location) needs_split [xecker] needs-split: 401 lines (limit
+400), 6 files (limit 15)` and exits 1 (2 at round 3), `size` exits 1. A change
+that size is split, not merged.
+
+- The project's own version line (`"version": "1.2.3",`) is not counted, so a
+  bump cannot tip a change over. Other pins count.
+- Declare where tests and frozen data live in `.xecker/policy.json` on main:
+  `{"size": {"test_paths": ["src/*.spec.*"], "data_paths": ["manifests/*.json"],
+  "embedded_tests": [{"globs": ["lib/tool.sh"], "from": "^# ---- tests"}]}}`.
+  In a file under `embedded_tests`, every line from the first match of `from` to
+  the end counts as test code. Without a declaration, a code file that holds test
+  declarations is counted whole and the output says the tests could not be
+  separated.
+- Override, for a person who owns the call: `check --size-ok-by "Ana Perez"
+  --size-reason "generated data, reviewed by hand"`. Both are required and go
+  to the metrics log (`xecker stats` counts them in `size_overrides`). The name is
+  self-reported.
+
 ## Known limits
 
 - Engines only read. The script runs the tests once and gives them the
